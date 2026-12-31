@@ -67,6 +67,13 @@ class ClusterClient
         'call' => true,
     ];
 
+    /** In a pipeline, none of these is repeated once it may have been sent, because that could undo a later one. */
+    private const PLUGIN_CHANGES = [
+        'plugin.attach' => true,
+        'plugin.detach' => true,
+        'plugin.prune' => true,
+    ];
+
     /** @var list<array{host: string, port: int}> */
     private array $seeds = [];
     private ?string $token;
@@ -269,6 +276,7 @@ class ClusterClient
         }
 
         $attempts = 0;
+        $sentBefore = false;
         while (true) {
             $attempts++;
             $sent = false;
@@ -282,10 +290,12 @@ class ClusterClient
                     return $c->call($request);
                 });
             } catch (TremulaException $e) {
+                $sent = $sent && !$e instanceof NotSentException;
+                $sentBefore = $sentBefore || $sent;
                 if (!self::isTemporary($e) || $attempts >= self::READ_ATTEMPTS || $this->closed) {
-                    throw $e;
+                    throw self::honest($e, $sentBefore);
                 }
-                if (self::isOnceOnly($request) && $sent && !$e instanceof NotSentException) {
+                if (self::isRollBack($request) && $sent) {
                     throw $e;
                 }
             }
@@ -330,7 +340,7 @@ class ClusterClient
         $remaining = range(0, $count - 1);
 
         try {
-            $this->repeatUntilDone(function () use (&$remaining, &$results, $identified, $requests): void {
+            $this->repeatUntilDone(function (bool &$anySent) use (&$remaining, &$results, $identified, $requests): void {
                 $curSlots = [];
                 foreach ($requests as $i => $req) {
                     $curSlots[$i] = $this->slotOf($req);
@@ -355,13 +365,16 @@ class ClusterClient
                     }
 
                     [$outcomes, $sent] = $this->runGroup($node, $batch);
+                    foreach ($outcomes as $outcome) {
+                        $anySent = $anySent || ($sent && !$outcome instanceof NotSentException);
+                    }
                     $error = null;
                     $again = [];
                     foreach ($indices as $pos => $idx) {
                         $outcome = $outcomes[$pos];
                         $isError = $outcome instanceof \Throwable;
                         $isUnsent = $isError && (!$sent || $outcome instanceof NotSentException);
-                        if (self::isOnceOnly($identified[$idx]) && !$isUnsent) {
+                        if (isset(self::PLUGIN_CHANGES[$identified[$idx]->op]) && !$isUnsent) {
                             // What happens to the others doesn't matter for this one.
                             $results[$idx] = $outcome;
                             continue;
@@ -451,9 +464,17 @@ class ClusterClient
      * Going back to the former version of a plugin exchanges the two, so doing it twice undoes it. It is only repeated
      * if it certainly wasn't sent: even after TRYAGAIN, it may have happened.
      */
-    private static function isOnceOnly(Request $request): bool
+    private static function isRollBack(Request $request): bool
     {
         return $request->op === 'plugin.attach' && (bool) ($request->opts['former'] ?? false);
+    }
+
+    /**
+     * NotSentException promises that nothing has happened, which an earlier attempt or another request may belie.
+     */
+    private static function honest(\Throwable $e, bool $sent): \Throwable
+    {
+        return $sent && $e instanceof NotSentException ? new TremulaException($e->getMessage(), 0, $e) : $e;
     }
 
     private function executeWrite(Request $request): mixed
@@ -472,10 +493,17 @@ class ClusterClient
 
         try {
             $result = null;
-            $this->repeatUntilDone(function () use ($request, $identified, &$result): void {
+            $this->repeatUntilDone(function (bool &$anySent) use ($request, $identified, &$result): void {
                 $curSlot = $this->slotOf($request);
                 $node = $this->selectTarget($request, $curSlot, true);
-                $result = $this->sendTo($node, static fn (Client $c): mixed => $c->call($identified));
+                $result = $this->sendTo($node, static function (Client $c) use ($identified, &$anySent): mixed {
+                    try {
+                        return $c->call($identified);
+                    } catch (\Throwable $e) {
+                        $anySent = $anySent || !$e instanceof NotSentException;
+                        throw $e;
+                    }
+                });
                 if ($curSlot !== null) {
                     $this->lastWritten[$curSlot] = self::clockMs();
                 }
@@ -489,17 +517,21 @@ class ClusterClient
         }
     }
 
-    private function repeatUntilDone(callable $fn): void
+    /**
+     * @param \Closure(bool&): void $fn Sets its argument if something was sent
+     */
+    private function repeatUntilDone(\Closure $fn): void
     {
         $deadline = $this->writeTimeout !== null
             ? self::clockMs() + ($this->writeTimeout * 1000.0)
             : null;
         $attempts = 0;
+        $anySent = false;
 
         while (true) {
             $attempts++;
             try {
-                $fn();
+                $fn($anySent);
 
                 return;
             } catch (\Throwable $e) {
@@ -508,7 +540,7 @@ class ClusterClient
                     || $this->closed
                     || ($deadline !== null && self::clockMs() > $deadline)
                 ) {
-                    throw $e;
+                    throw self::honest($e, $anySent);
                 }
             }
 
@@ -540,7 +572,8 @@ class ClusterClient
     {
         $writtenSlots = [];
         foreach ($indices as $i) {
-            if (self::isWrite($requests[$i])) {
+            // Changes of plugins have no slot, but an order.
+            if (self::isWrite($requests[$i]) || isset(self::PLUGIN_CHANGES[$requests[$i]->op])) {
                 $slotKey = $slots[$i] === null ? 'null' : (string) $slots[$i];
                 $writtenSlots[$slotKey] = true;
             }

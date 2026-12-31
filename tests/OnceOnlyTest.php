@@ -92,6 +92,47 @@ final class OnceOnlyTest extends TestCase
         }
     }
 
+    public function testAPipelineRepeatsNoChangeOfPlugins(): void
+    {
+        $names = ['pattern' => 'a.*', 'name' => 'a'];
+        $attach = new Request('plugin.attach', null, null, $names);
+        $set = new Request('set', 'a', 1);
+        $this->cluster->failWith('plugin.attach: TRYAGAIN', 'set: TRYAGAIN');
+        try {
+            $this->client->pipeline([
+                $attach, self::rollBack(), new Request('plugin.detach', null, null, $names), new Request('plugin.prune'), $set,
+            ]);
+            self::fail('Expected ClientException');
+        } catch (ClientException $e) {
+            self::assertSame('TRYAGAIN', $e->getErrorCode());
+        }
+        self::assertSame(['plugin.attach', 'plugin.attach', 'plugin.detach', 'plugin.prune', 'set', 'set'], $this->sent());
+
+        // Nobody knows what has become of the attach.
+        $this->cluster->failWith('plugin.attach: hang up');
+        try {
+            $this->client->pipeline([$attach, $set]);
+            self::fail('Expected an exception');
+        } catch (TremulaException $e) {
+            self::assertNotInstanceOf(ClientException::class, $e);
+        }
+        self::assertSame(['plugin.attach', 'set'], $this->sent());
+    }
+
+    public function testChangesOfPluginsStayInOrder(): void
+    {
+        $cluster = FakeCluster::start(3);
+        try {
+            $client = $cluster->connect();
+            for ($i = 0; $i < 10; $i++) {
+                $client->pipeline([new Request('plugin.attach'), self::rollBack(), new Request('plugin.prune')]);
+                self::assertCount(1, array_filter($cluster->drain()));
+            }
+        } finally {
+            $cluster->stop();
+        }
+    }
+
     public function testItIsNotRepeatedBecauseOfOthersInAPipeline(): void
     {
         $set = new Request('set', 'a', 1);
