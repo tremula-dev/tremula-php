@@ -8,7 +8,7 @@ use Tremula\Client;
 
 final class ServerHarness
 {
-    public const DEFAULT_BIN = '/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula';
+    public const DEFAULT_BIN = __DIR__ . '/../../tremula/bin/tremula';
 
     public static function binaryPath(): ?string
     {
