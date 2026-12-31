@@ -1,6 +1,6 @@
 # tremula-php
 
-Official PHP client for [Tremula](https://github.com/stephenbelanger/tremula) — a multiplexed binary CBOR client and topology-aware cluster client with zero runtime dependencies.
+Official PHP client for [Tremula](https://github.com/tremula-dev/tremula) — a multiplexed binary CBOR client and topology-aware cluster client with zero runtime dependencies.
 
 ## Requirements
 
