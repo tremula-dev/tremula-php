@@ -26,6 +26,21 @@ final class Request
     }
 
     /**
+     * Takes what call() does: a request, or the parts of one.
+     *
+     * @internal
+     * @param array<string, mixed>|null $opts
+     */
+    public static function of(
+        string|self $opOrRequest,
+        string|Bytes|null $path = null,
+        mixed $value = null,
+        ?array $opts = null,
+    ): self {
+        return $opOrRequest instanceof self ? $opOrRequest : new self($opOrRequest, $path, $value, $opts);
+    }
+
+    /**
      * Number of array elements left once trailing nulls are omitted.
      */
     public function arity(): int

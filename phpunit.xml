@@ -8,6 +8,9 @@
     <testsuites>
         <testsuite name="unit">
             <file>tests/CborAndFrameTest.php</file>
+            <file>tests/IdentityTest.php</file>
+            <file>tests/ObjectsTest.php</file>
+            <file>tests/OnceOnlyTest.php</file>
             <file>tests/OperationsTest.php</file>
             <file>tests/ShardRouterTest.php</file>
             <file>tests/TremulaMapperTest.php</file>
@@ -16,6 +19,7 @@
         <testsuite name="integration">
             <file>tests/StandaloneIntegrationTest.php</file>
             <file>tests/ClusterIntegrationTest.php</file>
+            <file>tests/GatesIntegrationTest.php</file>
         </testsuite>
     </testsuites>
 </phpunit>

@@ -1148,6 +1148,148 @@ trait OperationsTrait
         return $this->call('index.query', null, $value, $opts);
     }
 
+    // --- Objects ---
+
+    /**
+     * Has an object do something (see guides/OBJECTS.md of the server). $path ends with the name of the method, and
+     * $arguments is a map. Unless $consistency says something else, this waits until the effects are durable.
+     *
+     *     $client->callMethod('sales.shoes.reserve', ['quantity' => 2]);
+     *
+     * Throws a ClientException with the code REFUSED if the method returned an error. Nothing has changed then.
+     *
+     * @param array<string, mixed>|object|null $arguments Objects are mapped as by setObject()
+     */
+    public function callMethod(
+        string $path,
+        array|object|null $arguments = null,
+        ?string $consistency = null,
+    ): mixed {
+        if (is_object($arguments) && !$arguments instanceof \stdClass) {
+            $arguments = TremulaMapper::toValue($arguments);
+        }
+        if ($arguments === []) {
+            $arguments = new \stdClass();
+        }
+
+        return $this->call('call', $path, $arguments, self::buildOpts(consistency: $consistency));
+    }
+
+    /**
+     * Asks the gates whether what is at $path already would be accepted. Changes nothing.
+     *
+     * @return array<string, mixed>
+     */
+    public function gateCheck(string $path = '.', int $examples = 20): array
+    {
+        /** @var array<string, mixed> */
+        return $this->call('gate.check', $path, null, ['examples' => $examples]);
+    }
+
+    // --- Plugins ---
+
+    /**
+     * Uploads a component or its settings. Returns the hash that pluginAttach() needs.
+     */
+    public function pluginPut(string|Bytes $bytes): string
+    {
+        $res = $this->call('plugin.put', null, is_string($bytes) ? new Bytes($bytes) : $bytes);
+
+        return (string) $res['digest'];
+    }
+
+    /**
+     * Attaches a component to the objects at $pattern, or replaces the one with the same pattern and name. $component
+     * and $settings are hashes from pluginPut(). Without $component, everything that isn't given stays as it is.
+     *
+     * Returns once all nodes use it, which can take more than 30 seconds. If it validates changes, everything that is
+     * there already is checked first. If any of that is refused, this throws a ClientException with the code
+     * INVALIDDATA and changes nothing, unless $force is true. See guides/GATES.md of the server for what the result
+     * has.
+     *
+     * @return array<string, mixed>
+     */
+    public function pluginAttach(
+        string $pattern,
+        string $name,
+        ?string $component = null,
+        ?string $settings = null,
+        ?bool $report = null,
+        ?int $instructions = null,
+        ?bool $isolated = null,
+        bool $force = false,
+    ): array {
+        $opts = ['pattern' => $pattern, 'name' => $name];
+        if ($component !== null) {
+            $opts['component'] = $component;
+        }
+        if ($settings !== null) {
+            $opts['settings'] = $settings;
+        }
+        if ($report !== null) {
+            $opts['mode'] = $report ? 'report' : 'enforce';
+        }
+        if ($instructions !== null) {
+            $opts['instructions'] = $instructions;
+        }
+        if ($isolated !== null) {
+            $opts['isolated'] = $isolated;
+        }
+        if ($force) {
+            $opts['force'] = true;
+        }
+
+        /** @var array<string, mixed> */
+        return $this->call('plugin.attach', null, null, $opts);
+    }
+
+    /**
+     * Goes back to the version of a plugin that was there before.
+     *
+     * @return array<string, mixed>
+     */
+    public function pluginRollBack(string $pattern, string $name, bool $force = false): array
+    {
+        $opts = ['pattern' => $pattern, 'name' => $name, 'former' => true];
+        if ($force) {
+            $opts['force'] = true;
+        }
+
+        /** @var array<string, mixed> */
+        return $this->call('plugin.attach', null, null, $opts);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function pluginDetach(string $pattern, string $name): array
+    {
+        /** @var array<string, mixed> */
+        return $this->call('plugin.detach', null, null, ['pattern' => $pattern, 'name' => $name]);
+    }
+
+    /**
+     * What is attached, and which nodes can use it.
+     *
+     * @return array<string, mixed>
+     */
+    public function pluginList(): array
+    {
+        /** @var array<string, mixed> */
+        return $this->call('plugin.list');
+    }
+
+    /**
+     * Deletes components and settings that aren't attached, and weren't until the last change. Returns their hashes.
+     *
+     * @return list<string>
+     */
+    public function pluginPrune(): array
+    {
+        /** @var list<string> */
+        return $this->call('plugin.prune')['deleted'];
+    }
+
     // --- Helpers ---
 
     /**

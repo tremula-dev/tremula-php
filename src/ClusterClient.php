@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tremula;
 
 use Tremula\Exception\ClientException;
+use Tremula\Exception\NotSentException;
 use Tremula\Exception\ProtocolException;
 use Tremula\Exception\TremulaException;
 
@@ -63,6 +64,7 @@ class ClusterClient
         'ts.add' => true,
         'bit.set' => true,
         'bit.op' => true,
+        'call' => true,
     ];
 
     /** @var list<array{host: string, port: int}> */
@@ -160,6 +162,16 @@ class ClusterClient
         return $this->closed;
     }
 
+    /**
+     * See Client::withIdentity().
+     *
+     * @param string|int|float|bool|array<mixed>|object $identity
+     */
+    public function withIdentity(string|int|float|bool|array|object $identity): IdentifiedClusterClient
+    {
+        return new IdentifiedClusterClient($this, new Identity($identity));
+    }
+
     public function getEpoch(): int
     {
         return $this->epoch;
@@ -250,9 +262,7 @@ class ClusterClient
         mixed $value = null,
         ?array $opts = null,
     ): mixed {
-        $request = $opOrRequest instanceof Request
-            ? $opOrRequest
-            : new Request($opOrRequest, $path, $value, $opts);
+        $request = Request::of($opOrRequest, $path, $value, $opts);
 
         if (self::isWrite($request)) {
             return $this->executeWrite($request);
@@ -261,19 +271,21 @@ class ClusterClient
         $attempts = 0;
         while (true) {
             $attempts++;
+            $sent = false;
             try {
                 $slot = $this->slotOf($request);
                 $node = $this->selectTarget($request, $slot, false);
 
-                return $this->sendTo($node, static fn (Client $c): mixed => $c->call($request));
-            } catch (ClientException $e) {
-                if ($e->getErrorCode() !== 'TRYAGAIN' || $attempts >= self::READ_ATTEMPTS) {
+                return $this->sendTo($node, static function (Client $c) use ($request, &$sent): mixed {
+                    $sent = true;
+
+                    return $c->call($request);
+                });
+            } catch (TremulaException $e) {
+                if (!self::isTemporary($e) || $attempts >= self::READ_ATTEMPTS) {
                     throw $e;
                 }
-            } catch (ProtocolException $e) {
-                throw $e;
-            } catch (TremulaException $e) {
-                if ($attempts >= self::READ_ATTEMPTS) {
+                if (self::isOnceOnly($request) && $sent && !$e instanceof NotSentException) {
                     throw $e;
                 }
             }
@@ -342,18 +354,30 @@ class ClusterClient
                         $batch[] = $identified[$idx];
                     }
 
-                    try {
-                        $groupResults = $this->sendTo($node, static fn (Client $c): array => $c->pipeline($batch));
-                        foreach ($indices as $pos => $origIdx) {
-                            $results[$origIdx] = $groupResults[$pos];
+                    [$outcomes, $sent] = $this->runGroup($node, $batch);
+                    $error = null;
+                    $again = [];
+                    foreach ($indices as $pos => $idx) {
+                        $outcome = $outcomes[$pos];
+                        $isError = $outcome instanceof \Throwable;
+                        $isUnsent = $isError && (!$sent || $outcome instanceof NotSentException);
+                        if (self::isOnceOnly($identified[$idx]) && !$isUnsent) {
+                            // What happens to the others doesn't matter for this one.
+                            $results[$idx] = $outcome;
+                            continue;
                         }
-                    } catch (\Throwable $e) {
-                        if (self::isTemporary($e)) {
-                            $temporary = $e;
-                            $failed = array_merge($failed, $indices);
+                        $again[] = $idx;
+                        if ($isError) {
+                            $error ??= $outcome;
                         } else {
-                            $final = $e;
+                            $results[$idx] = $outcome;
                         }
+                    }
+                    if ($error !== null && self::isTemporary($error)) {
+                        $temporary = $error;
+                        $failed = array_merge($failed, $again);
+                    } elseif ($error !== null) {
+                        $final = $error;
                     }
                 }
 
@@ -381,12 +405,55 @@ class ClusterClient
             }
         }
 
+        // Only requests that mustn't be repeated leave an error here.
+        foreach ($results as $result) {
+            if ($result instanceof \Throwable) {
+                throw $result;
+            }
+        }
+
         return $results;
+    }
+
+    /**
+     * @param array{id: string, name: string, host: string, port: int, tls_name: ?string} $node
+     * @param list<Request> $requests
+     * @return array{list<mixed>, bool} An outcome for each request, and whether they may have been sent
+     */
+    private function runGroup(array $node, array $requests): array
+    {
+        $sent = false;
+        $outcomes = null;
+        try {
+            $this->sendTo($node, static function (Client $c) use ($requests, &$sent, &$outcomes): void {
+                $sent = true;
+                $outcomes = $c->pipelineOutcomes($requests);
+                foreach ($outcomes as $outcome) {
+                    // So that this node is avoided.
+                    if ($outcome instanceof TremulaException && !$outcome instanceof ClientException && self::isTemporary($outcome)) {
+                        throw $outcome;
+                    }
+                }
+            });
+        } catch (\Throwable $e) {
+            $outcomes ??= array_fill(0, count($requests), $e);
+        }
+
+        return [$outcomes, $sent];
     }
 
     public static function isWrite(Request $request): bool
     {
         return isset(self::WRITE_OPS[$request->op]);
+    }
+
+    /**
+     * Going back to the former version of a plugin exchanges the two, so doing it twice undoes it. It is only repeated
+     * if it certainly wasn't sent: even after TRYAGAIN, it may have happened.
+     */
+    private static function isOnceOnly(Request $request): bool
+    {
+        return $request->op === 'plugin.attach' && (bool) ($request->opts['former'] ?? false);
     }
 
     private function executeWrite(Request $request): mixed

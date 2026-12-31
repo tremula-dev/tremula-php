@@ -18,6 +18,7 @@ use Tremula\Exception\TremulaException;
 class Client
 {
     use OperationsTrait;
+    use ConnectionOperationsTrait;
 
     public const VERSION = '0.1.0';
     public const DEFAULT_PORT = 7420;
@@ -166,6 +167,20 @@ class Client
     }
 
     /**
+     * This client on behalf of somebody who uses the application, such as ['user' => 17]. What that means is up to
+     * the gates (see guides/GATES.md of the server). It uses the same connection.
+     *
+     * It can't be null: a request without an identity is from the application itself, which may do everything that
+     * its token allows.
+     *
+     * @param string|int|float|bool|array<mixed>|object $identity Objects are mapped as by setObject()
+     */
+    public function withIdentity(string|int|float|bool|array|object $identity): IdentifiedClient
+    {
+        return new IdentifiedClient($this, new Identity($identity));
+    }
+
+    /**
      * Authenticates the connection with an ACL token.
      *
      * @return array<string, mixed>
@@ -189,9 +204,7 @@ class Client
         bool $forwarded = false,
         ?float $timeout = null,
     ): mixed {
-        $request = $opOrRequest instanceof Request
-            ? $opOrRequest
-            : new Request($opOrRequest, $path, $value, $opts);
+        $request = Request::of($opOrRequest, $path, $value, $opts);
 
         $flags = $forwarded ? Frame::FLAG_FORWARDED : Frame::FLAG_NONE;
         $id = $this->allocateIds(1);
@@ -209,19 +222,6 @@ class Client
     }
 
     /**
-     * Prepares a path template on this connection and returns a reusable 6-byte "PH" handle.
-     */
-    public function preparePath(string|Bytes $path): Bytes
-    {
-        $res = $this->call('path.prepare', $path);
-        if (!$res instanceof Bytes) {
-            throw new ProtocolException('Expected Bytes handle from path.prepare');
-        }
-
-        return $res;
-    }
-
-    /**
      * Sends a request with NO_REPLY flag and id 0; the server does not send a reply.
      *
      * @param array<string, mixed>|null $opts
@@ -236,9 +236,7 @@ class Client
             throw new NotSentException($this->closeReason ?? 'Connection closed');
         }
 
-        $request = $opOrRequest instanceof Request
-            ? $opOrRequest
-            : new Request($opOrRequest, $path, $value, $opts);
+        $request = Request::of($opOrRequest, $path, $value, $opts);
 
         $wire = Frame::request($request, Frame::CONNECTION_ID, Frame::FLAG_NO_REPLY)->encode();
         $this->writeAll($wire);
@@ -252,111 +250,103 @@ class Client
      */
     public function pipeline(array $requests, ?float $timeout = null): array
     {
-        $total = count($requests);
-        if ($total === 0) {
-            return [];
+        $outcomes = $this->pipelineOutcomes($requests, $timeout);
+        foreach ($outcomes as $outcome) {
+            if ($outcome instanceof \Throwable) {
+                throw $outcome;
+            }
         }
 
-        $results = [];
-        $offset = 0;
+        return $outcomes;
+    }
 
-        while ($offset < $total) {
-            $count = min(self::MAX_PIPELINE_BATCH, $total - $offset);
-            $baseId = $this->allocateIds($count);
-
-            for ($i = 0; $i < $count; $i++) {
-                $this->pendingIds[$baseId + $i] = true;
+    /**
+     * Like pipeline(), but returns what has become of each request: its result, or an exception. Those that certainly
+     * weren't sent have a NotSentException.
+     *
+     * @internal
+     * @param list<Request> $requests
+     * @return list<mixed>
+     */
+    public function pipelineOutcomes(array $requests, ?float $timeout = null): array
+    {
+        $outcomes = [];
+        $failed = false;
+        foreach (array_chunk($requests, self::MAX_PIPELINE_BATCH) as $chunk) {
+            $results = $failed
+                ? array_fill(0, count($chunk), new NotSentException('An earlier request of the pipeline failed'))
+                : $this->pipelineChunk($chunk, $timeout);
+            foreach ($results as $result) {
+                $failed = $failed || $result instanceof \Throwable;
+                $outcomes[] = $result;
             }
+        }
 
-            try {
-                $buf = '';
-                for ($i = 0; $i < $count; $i++) {
-                    $buf .= Frame::request($requests[$offset + $i], $baseId + $i, Frame::FLAG_NONE)->encode();
-                    if (strlen($buf) >= self::WRITE_CHUNK_BYTES) {
-                        $this->writeAll($buf);
-                        $buf = '';
-                    }
-                }
-                if ($buf !== '') {
+        return $outcomes;
+    }
+
+    /**
+     * @param non-empty-list<Request> $requests
+     * @return list<mixed> An outcome for each request
+     */
+    private function pipelineChunk(array $requests, ?float $timeout): array
+    {
+        $count = count($requests);
+        try {
+            $baseId = $this->allocateIds($count);
+        } catch (TremulaException $e) {
+            return array_fill(0, $count, $e);
+        }
+        for ($i = 0; $i < $count; $i++) {
+            $this->pendingIds[$baseId + $i] = true;
+        }
+
+        $frames = [];
+        $error = null;
+        try {
+            $buf = '';
+            foreach ($requests as $i => $request) {
+                $buf .= Frame::request($request, $baseId + $i, Frame::FLAG_NONE)->encode();
+                if (strlen($buf) >= self::WRITE_CHUNK_BYTES) {
                     $this->writeAll($buf);
+                    $buf = '';
                 }
-            } catch (\Throwable $e) {
-                for ($i = 0; $i < $count; $i++) {
-                    unset($this->pendingIds[$baseId + $i], $this->receivedReplies[$baseId + $i]);
-                }
-                $this->shutDown('Pipeline was interrupted: ' . $e->getMessage());
-                throw $e;
+            }
+            if ($buf !== '') {
+                $this->writeAll($buf);
             }
 
             $deadline = $timeout !== null ? microtime(true) + $timeout : null;
-            $batchFrames = [];
-            $remaining = $count;
-
-            try {
-                for ($i = 0; $i < $count; $i++) {
-                    $id = $baseId + $i;
-                    if (isset($this->receivedReplies[$id])) {
-                        $batchFrames[$id] = $this->receivedReplies[$id];
-                        unset($this->receivedReplies[$id], $this->pendingIds[$id]);
-                        $remaining--;
-                    }
+            while (count($frames) < $count) {
+                $remaining = $deadline !== null ? $deadline - microtime(true) : null;
+                $frame = $remaining === null || $remaining > 0.0 ? $this->readFrame($remaining) : null;
+                if ($frame === null) {
+                    throw new TremulaException("No pipeline reply within {$timeout} seconds");
                 }
-
-                while ($remaining > 0) {
-                    $remTimeout = null;
-                    if ($deadline !== null) {
-                        $remTimeout = $deadline - microtime(true);
-                        if ($remTimeout <= 0.0) {
-                            $this->shutDown("No pipeline reply within {$timeout} seconds");
-                            throw new TremulaException($this->closeReason ?? 'Read timed out');
-                        }
-                    }
-
-                    $frame = $this->readFrame($remTimeout);
-                    if ($frame === null) {
-                        $this->shutDown("No pipeline reply within {$timeout} seconds");
-                        throw new TremulaException($this->closeReason ?? 'Read timed out');
-                    }
-
-                    $this->dispatchFrame($frame);
-
-                    if ($frame->id >= $baseId && $frame->id < $baseId + $count && isset($this->receivedReplies[$frame->id])) {
-                        $batchFrames[$frame->id] = $this->receivedReplies[$frame->id];
-                        unset($this->receivedReplies[$frame->id], $this->pendingIds[$frame->id]);
-                        $remaining--;
-                    }
-                }
-            } finally {
-                for ($i = 0; $i < $count; $i++) {
-                    unset($this->pendingIds[$baseId + $i], $this->receivedReplies[$baseId + $i]);
+                $this->dispatchFrame($frame);
+                if (isset($this->receivedReplies[$frame->id]) && $frame->id >= $baseId && $frame->id < $baseId + $count) {
+                    $frames[$frame->id - $baseId] = $this->receivedReplies[$frame->id];
+                    unset($this->receivedReplies[$frame->id], $this->pendingIds[$frame->id]);
                 }
             }
-
-            for ($i = 0; $i < $count; $i++) {
-                $results[] = $this->unwrapFrame($batchFrames[$baseId + $i]);
-            }
-
-            $offset += $count;
+        } catch (\Throwable $e) {
+            // Nobody would read the other replies.
+            $this->shutDown('Pipeline was interrupted: ' . $e->getMessage());
+            $error = $e;
         }
 
-        return $results;
-    }
+        $outcomes = [];
+        for ($i = 0; $i < $count; $i++) {
+            unset($this->pendingIds[$baseId + $i], $this->receivedReplies[$baseId + $i]);
+            try {
+                // Some may have been answered before the connection was lost.
+                $outcomes[] = isset($frames[$i]) ? $this->unwrapFrame($frames[$i]) : $error;
+            } catch (TremulaException $e) {
+                $outcomes[] = $e;
+            }
+        }
 
-    // --- Live Push Subscriptions ---
-
-    public function watch(string $path = '.', int $bufferSize = 64): Subscription
-    {
-        return $this->subscribe(new Request('watch', $path), $bufferSize);
-    }
-
-    public function streamFollow(string $path, string $after = '$', int $bufferSize = 64): Subscription
-    {
-        return $this->subscribe(new Request('stream.follow', $path, null, ['after' => $after]), $bufferSize);
-    }
-
-    public function liveQuery(string $queryPath, int $bufferSize = 64): Subscription
-    {
-        return $this->subscribe(new Request('live_query', $queryPath), $bufferSize);
+        return $outcomes;
     }
 
     public function subscribe(Request $request, int $bufferSize = 64, bool $forwarded = false): Subscription
