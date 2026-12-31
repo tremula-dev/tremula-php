@@ -52,4 +52,19 @@ final class OperationsTest extends TestCase
             ['index.query', null, 'red', ['name' => 'by_color', 'include_values' => true, 'consistency' => 'primary']],
         ], $server->drain());
     }
+
+    public function testAReplyMayTakeLongerThanTheTimeoutOfSockets(): void
+    {
+        $cluster = FakeCluster::start(1);
+        $before = ini_set('default_socket_timeout', '1');
+        try {
+            $client = $cluster->connect();
+            $cluster->failWith('delay');
+            self::assertSame(FakeServer::ANSWER, $client->pluginAttach('a.*', 'a'));
+            self::assertCount(1, $cluster->drain()[0]);
+        } finally {
+            ini_set('default_socket_timeout', (string) $before);
+            $cluster->stop();
+        }
+    }
 }
