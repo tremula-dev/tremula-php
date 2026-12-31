@@ -205,7 +205,7 @@ $client->pluginAttach('orders.*', 'order', report: false);        // throws if t
 $client->pluginRollBack('orders.*', 'order');
 ```
 
-All of this is on `ClusterClient`, too. It repeats requests that fail for the time being, but never `pluginRollBack`, which would undo itself, unless it certainly wasn't sent.
+All of this is on `ClusterClient`, too. It repeats requests that fail for the time being, but never `pluginRollBack`, which would undo itself, unless it certainly wasn't sent. In a pipeline, that goes for every request that attaches, detaches or prunes plugins, because repeating one could undo a later one.
 
 ## Error Handling
 

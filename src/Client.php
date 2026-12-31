@@ -39,6 +39,9 @@ class Client
     /** @var array<int, Frame> Replies received out-of-order and buffered by ID */
     private array $receivedReplies = [];
 
+    /** @var array<int, int> Subscriptions that lag and are being ended, keyed by the ID of the request for that */
+    private array $ending = [];
+
     /** @var array<int, Subscription> Active subscriptions keyed by frame ID */
     private array $subscriptions = [];
 
@@ -212,8 +215,7 @@ class Client
 
         try {
             $wire = Frame::request($request, $id, $flags)->encode();
-            $this->writeAll($wire);
-            $frame = $this->readReply($id, $timeout);
+            $frame = $this->exchange($wire, $id, $timeout);
         } finally {
             unset($this->pendingIds[$id], $this->receivedReplies[$id]);
         }
@@ -251,7 +253,11 @@ class Client
     public function pipeline(array $requests, ?float $timeout = null): array
     {
         $outcomes = $this->pipelineOutcomes($requests, $timeout);
-        foreach ($outcomes as $outcome) {
+        foreach ($outcomes as $i => $outcome) {
+            if ($outcome instanceof NotSentException && $i > 0) {
+                // Those before it were sent.
+                throw new TremulaException($outcome->getMessage(), 0, $outcome);
+            }
             if ($outcome instanceof \Throwable) {
                 throw $outcome;
             }
@@ -303,12 +309,14 @@ class Client
 
         $frames = [];
         $error = null;
+        $written = false;
         try {
             $buf = '';
             foreach ($requests as $i => $request) {
                 $buf .= Frame::request($request, $baseId + $i, Frame::FLAG_NONE)->encode();
                 if (strlen($buf) >= self::WRITE_CHUNK_BYTES) {
                     $this->writeAll($buf);
+                    $written = true;
                     $buf = '';
                 }
             }
@@ -332,7 +340,8 @@ class Client
         } catch (\Throwable $e) {
             // Nobody would read the other replies.
             $this->shutDown('Pipeline was interrupted: ' . $e->getMessage());
-            $error = $e;
+            // A signal handler can have closed the client in between.
+            $error = $written && $e instanceof NotSentException ? new TremulaException($e->getMessage(), 0, $e) : $e;
         }
 
         $outcomes = [];
@@ -361,8 +370,7 @@ class Client
 
         try {
             $wire = Frame::request($request, $id, $flags)->encode();
-            $this->writeAll($wire);
-            $frame = $this->readReply($id, null);
+            $frame = $this->exchange($wire, $id, null);
             $sub->acknowledge($this->unwrapFrame($frame));
         } catch (\Throwable $e) {
             unset($this->pendingIds[$id], $this->receivedReplies[$id], $this->subscriptions[$id]);
@@ -381,7 +389,7 @@ class Client
     public function unsubscribe(Subscription $sub): bool
     {
         $id = $sub->getId();
-        if (($this->subscriptions[$id] ?? null) !== $sub) {
+        if (($this->subscriptions[$id] ?? null) !== $sub || $sub->isLagged()) {
             return false;
         }
 
@@ -421,23 +429,41 @@ class Client
 
             try {
                 $frame = $this->readFrame($remaining);
+                if ($frame === null) {
+                    return null;
+                }
+                $this->dispatchFrame($frame);
             } catch (TremulaException) {
                 if ($sub->hasBuffered()) {
                     return $sub->shiftBuffered();
                 }
 
                 return null;
+            } catch (\Throwable $e) {
+                $this->shutDown('Reading was interrupted: ' . $e->getMessage());
+                throw $e;
             }
-
-            if ($frame === null) {
-                return null;
-            }
-
-            $this->dispatchFrame($frame);
         }
     }
 
     // --- Wire Multiplexing Internals ---
+
+    /**
+     * Sends a request and waits for the reply. If something interrupts that, such as an exception of a signal handler,
+     * this closes the connection: a part of a frame may have been written, or lost after it was read, and another
+     * request could get the late reply.
+     */
+    private function exchange(string $wire, int $id, ?float $timeout): Frame
+    {
+        try {
+            $this->writeAll($wire);
+
+            return $this->readReply($id, $timeout);
+        } catch (\Throwable $e) {
+            $this->shutDown('A request was interrupted: ' . $e->getMessage());
+            throw $e;
+        }
+    }
 
     private function allocateIds(int $count): int
     {
@@ -482,6 +508,7 @@ class Client
                 isset($this->pendingIds[$base])
                 || isset($this->receivedReplies[$base])
                 || isset($this->subscriptions[$base])
+                || isset($this->ending[$base])
             ) {
                 return $base;
             }
@@ -489,7 +516,7 @@ class Client
             return null;
         }
 
-        foreach ([$this->pendingIds, $this->receivedReplies, $this->subscriptions] as $table) {
+        foreach ([$this->pendingIds, $this->receivedReplies, $this->subscriptions, $this->ending] as $table) {
             foreach ($table as $used => $_) {
                 if ($used >= $base && $used <= $last) {
                     $highest = $highest === null ? $used : max($highest, $used);
@@ -509,17 +536,23 @@ class Client
         $len = strlen($data);
         $written = 0;
 
-        while ($written < $len) {
-            $chunk = $written === 0 ? $data : substr($data, $written);
-            $n = @fwrite($this->socket, $chunk);
-            if ($n === false || $n === 0) {
-                $this->shutDown('Socket write failed');
-                throw new TremulaException('Socket write failed');
+        try {
+            while ($written < $len) {
+                $chunk = $written === 0 ? $data : substr($data, $written);
+                $n = @fwrite($this->socket, $chunk);
+                if ($n === false || $n === 0 || $this->socket === null) {
+                    $this->shutDown('Socket write failed');
+                    throw new TremulaException($this->closeReason ?? 'Socket write failed');
+                }
+                $written += $n;
             }
-            $written += $n;
-        }
 
-        @fflush($this->socket);
+            @fflush($this->socket);
+        } catch (\Throwable $e) {
+            // The server would take the next request for the rest of this one.
+            $this->shutDown('Writing was interrupted: ' . $e->getMessage());
+            throw $e;
+        }
     }
 
     private function readReply(int $id, ?float $timeoutSeconds): Frame
@@ -619,6 +652,10 @@ class Client
             }
 
             $chunk = @fread($this->socket, self::READ_CHUNK_BYTES);
+            if ($this->socket === null) {
+                // A signal handler has closed the client.
+                throw new TremulaException($this->closeReason ?? 'Connection closed');
+            }
             // After default_socket_timeout, which isn't about how long a reply or an event may take.
             if (($chunk === false || $chunk === '') && stream_get_meta_data($this->socket)['timed_out']) {
                 if ($deadline !== null && microtime(true) >= $deadline) {
@@ -650,6 +687,11 @@ class Client
                 $this->shutDown('Server closed the connection: ' . $err->getMessage());
                 throw $err;
             }
+            if (isset($this->ending[$frame->id])) {
+                unset($this->subscriptions[$this->ending[$frame->id]], $this->ending[$frame->id]);
+
+                return;
+            }
             if (isset($this->pendingIds[$frame->id])) {
                 $this->receivedReplies[$frame->id] = $frame;
             }
@@ -670,11 +712,12 @@ class Client
                 unset($this->subscriptions[$frame->id]);
                 $sub->markClosed();
             } elseif (!$delivered) {
-                unset($this->subscriptions[$frame->id]);
-                // Best-effort NO_REPLY unsubscribe so server stops pushing for lagged sub.
+                // The server may have sent more events, so its id stays taken until that has ended.
                 try {
-                    $this->sendNoReply('unsubscribe', null, $frame->id);
-                } catch (\Throwable) {
+                    $id = $this->allocateIds(1);
+                    $this->ending[$id] = $frame->id;
+                    $this->writeAll(Frame::request(new Request('unsubscribe', null, $frame->id), $id)->encode());
+                } catch (TremulaException) {
                 }
             }
 
@@ -703,6 +746,7 @@ class Client
         $this->closeReason = $reason;
         $this->pendingIds = [];
         $this->receivedReplies = [];
+        $this->ending = [];
         foreach ($this->subscriptions as $sub) {
             $sub->markClosed();
         }

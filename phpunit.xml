@@ -9,6 +9,7 @@
         <testsuite name="unit">
             <file>tests/CborAndFrameTest.php</file>
             <file>tests/IdentityTest.php</file>
+            <file>tests/InterruptionTest.php</file>
             <file>tests/ObjectsTest.php</file>
             <file>tests/OnceOnlyTest.php</file>
             <file>tests/OperationsTest.php</file>
