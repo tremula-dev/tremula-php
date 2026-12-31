@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tremula\Tests;
 
 use PHPUnit\Framework\TestCase;
+use Tremula\Exception\NotSentException;
 use Tremula\Exception\TremulaException;
 use Tremula\Request;
 use Tremula\Tests\Fixtures\CartItem;
@@ -64,6 +65,34 @@ final class OperationsTest extends TestCase
             self::assertCount(1, $cluster->drain()[0]);
         } finally {
             ini_set('default_socket_timeout', (string) $before);
+            $cluster->stop();
+        }
+    }
+
+    public function testAClosedClusterClientDoesNotConnectAgain(): void
+    {
+        $cluster = FakeCluster::start(1);
+        try {
+            $client = $cluster->connect();
+            $view = $client->withIdentity('ada');
+            $client->close();
+            $ways = [
+                fn () => $client->get('a'),
+                fn () => $client->set('a', 1),
+                fn () => $client->pipeline([new Request('get', 'a')]),
+                fn () => $view->get('a'),
+                fn () => $client->refresh(),
+            ];
+            foreach ($ways as $way) {
+                try {
+                    $way();
+                    self::fail('Expected NotSentException');
+                } catch (NotSentException $e) {
+                    self::assertSame('Client is closed', $e->getMessage());
+                }
+            }
+            self::assertSame([[]], $cluster->drain());
+        } finally {
             $cluster->stop();
         }
     }
