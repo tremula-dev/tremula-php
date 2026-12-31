@@ -619,6 +619,13 @@ class Client
             }
 
             $chunk = @fread($this->socket, self::READ_CHUNK_BYTES);
+            // After default_socket_timeout, which isn't about how long a reply or an event may take.
+            if (($chunk === false || $chunk === '') && stream_get_meta_data($this->socket)['timed_out']) {
+                if ($deadline !== null && microtime(true) >= $deadline) {
+                    return false;
+                }
+                continue;
+            }
             if ($chunk === false || ($chunk === '' && feof($this->socket))) {
                 $this->shutDown('Connection closed');
                 throw new TremulaException('Connection closed');
