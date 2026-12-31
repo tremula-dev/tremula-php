@@ -282,7 +282,7 @@ class ClusterClient
                     return $c->call($request);
                 });
             } catch (TremulaException $e) {
-                if (!self::isTemporary($e) || $attempts >= self::READ_ATTEMPTS) {
+                if (!self::isTemporary($e) || $attempts >= self::READ_ATTEMPTS || $this->closed) {
                     throw $e;
                 }
                 if (self::isOnceOnly($request) && $sent && !$e instanceof NotSentException) {
@@ -589,6 +589,10 @@ class ClusterClient
      */
     private function peerFor(array $node): Client
     {
+        if ($this->closed) {
+            throw new NotSentException('Client is closed');
+        }
+
         $id = $node['id'];
         if (isset($this->peers[$id]) && !$this->peers[$id]->isClosed()) {
             return $this->peers[$id];
@@ -602,6 +606,12 @@ class ClusterClient
             connectTimeout: $this->connectTimeout,
             tlsName: $node['tls_name'],
         );
+
+        // By a signal handler, for example.
+        if ($this->closed) {
+            $client->close();
+            throw new NotSentException('Client is closed');
+        }
 
         // Do not cache temporary seed connections under synthetic seed IDs.
         if (!str_starts_with($id, 'seed ')) {
