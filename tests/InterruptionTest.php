@@ -65,8 +65,16 @@ final class InterruptionTest extends TestCase
             // to take longer than until the first signal.
             $socket = (new \ReflectionProperty(Client::class, 'socket'))->getValue($this->client);
             stream_set_timeout($socket, $i === 3 ? 1 : 0, $i === 3 ? 0 : 100_000);
+            // Only once: if several handlers that had to wait throw, PHP 8.4.29 skips all catch blocks.
+            $thrown = false;
+            $handler = static function () use (&$thrown): void {
+                if (!$thrown) {
+                    $thrown = true;
+                    throw new \DomainException('Interrupted');
+                }
+            };
             try {
-                self::interrupt(static fn () => throw new \DomainException('Interrupted'), fn () => $way($this->client));
+                self::interrupt($handler, fn () => $way($this->client));
                 self::fail('Expected an exception');
             } catch (\DomainException $e) {
                 self::assertSame('Interrupted', $e->getMessage());
