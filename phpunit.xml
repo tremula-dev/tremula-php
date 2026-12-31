@@ -8,6 +8,7 @@
     <testsuites>
         <testsuite name="unit">
             <file>tests/CborAndFrameTest.php</file>
+            <file>tests/OperationsTest.php</file>
             <file>tests/ShardRouterTest.php</file>
             <file>tests/TremulaMapperTest.php</file>
             <file>tests/WriteIdsTest.php</file>
