@@ -178,6 +178,35 @@ $values = $cluster->pipeline([
 $cluster->close();
 ```
 
+## Gates, Objects, and Plugins
+
+On behalf of somebody who uses the application, for clusters with gates that decide about access:
+
+```php
+$ada = $client->withIdentity(['user' => 17]);
+$ada->get('orders.1'); // throws a ClientException with the code DENIED if that isn't for them
+```
+
+The identity can be anything that CBOR has, and only the gates know what it means. A request without one is from the application itself, so `withIdentity(null)` is a `TypeError`. The view uses the connections of the client, and has all of its operations, except `auth` and `close`. Its identity wins over an option `identity` of a single request.
+
+Having an object do something, with a component that has methods:
+
+```php
+$client->callMethod('sales.shoes.reserve', ['quantity' => 2]); // throws with the code REFUSED if the method says no
+```
+
+Attaching such a component or a gate to objects on all nodes, while they are in use:
+
+```php
+$order = $client->pluginPut(file_get_contents('order.wasm'));
+$client->pluginAttach('orders.*', 'order', $order, report: true); // only counts what it would refuse
+$client->gateCheck('orders');                                     // tells what is there already that it would refuse
+$client->pluginAttach('orders.*', 'order', report: false);        // throws if there is any
+$client->pluginRollBack('orders.*', 'order');
+```
+
+All of this is on `ClusterClient`, too. It repeats requests that fail for the time being, but never `pluginRollBack`, which would undo itself, unless it certainly wasn't sent.
+
 ## Error Handling
 
 All exceptions inherit from `Tremula\Exception\TremulaException`:

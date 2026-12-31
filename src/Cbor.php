@@ -172,6 +172,12 @@ final class Cbor
             return;
         }
 
+        if ($value instanceof Identity) {
+            $out .= $value->cbor;
+
+            return;
+        }
+
         if ($value instanceof Request) {
             $out .= self::encodeRequest($value);
 
