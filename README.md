@@ -84,6 +84,63 @@ $tlsClient = new Client(
 $unixClient = Client::unix('/tmp/tremula.sock');
 ```
 
+## Object Mapping
+
+Store and hydrate strongly-typed PHP 8.2+ `readonly` DTOs, mutable DTOs, nested objects, `BackedEnum`/`UnitEnum`, `DateTimeImmutable`, `Bytes`, and `TremulaSet` with zero runtime dependencies using `#[TremulaField]`, `#[TremulaArray]`, and `setObject` / `mergeObject` / `getAs` (available on both `Client` and `ClusterClient`):
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use Tremula\Attribute\TremulaArray;
+use Tremula\Attribute\TremulaField;
+use Tremula\Client;
+
+enum SessionStatus: string
+{
+    case Active = 'active';
+    case Idle = 'idle';
+}
+
+final readonly class CartItem
+{
+    public function __construct(
+        public string $sku,
+        public int $qty,
+        #[TremulaField(name: 'unit_price')]
+        public float $unitPrice,
+    ) {}
+}
+
+final readonly class Session
+{
+    /** @param list<CartItem> $cart */
+    public function __construct(
+        #[TremulaField(name: 'user_id')]
+        public string $userId,
+        public int $views = 0,
+        public SessionStatus $status = SessionStatus::Active,
+        #[TremulaArray(CartItem::class)]
+        public array $cart = [],
+        #[TremulaField(ignore: true)]
+        public string $localOnly = 'ephemeral',
+    ) {}
+}
+
+$client = new Client('127.0.0.1', 7420);
+
+$client->setObject('sessions.s1', new Session(
+    userId: 'u42',
+    cart: [new CartItem('A1', 2, 19.99)],
+), ttlMs: 60_000);
+
+// Surgically mutate a single field in Tremula, then hydrate the full DTO
+$client->incr('sessions.s1.views');
+$session = $client->getAs('sessions.s1', Session::class);
+// $session->views === 1, $session->cart[0] instanceof CartItem
+```
+
 ## Cluster Usage
 
 `ClusterClient` discovers cluster topology via `cluster.topology`, routes writes to slot primaries and reads to primaries or in-sync replicas using FNV-1a 64-bit slot routing, enforces 1,500 ms read-your-writes stickiness per slot, and attaches per-slot idempotent `write_id`s so writes safely retry across `TRYAGAIN` and node failovers.

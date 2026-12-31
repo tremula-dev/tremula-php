@@ -5,8 +5,14 @@ declare(strict_types=1);
 namespace Tremula\Tests;
 
 use PHPUnit\Framework\TestCase;
+use Tremula\Bytes;
 use Tremula\ClusterClient;
 use Tremula\Request;
+use Tremula\Tests\Fixtures\CartItem;
+use Tremula\Tests\Fixtures\Session;
+use Tremula\Tests\Fixtures\SessionPatch;
+use Tremula\Tests\Fixtures\SessionStatus;
+use Tremula\TremulaSet;
 
 final class ClusterIntegrationTest extends TestCase
 {
@@ -108,6 +114,56 @@ final class ClusterIntegrationTest extends TestCase
             // Idempotent increment after failover
             self::assertSame(1, $cluster->incr('counter', 1, consistency: 'replicated'));
             self::assertSame(2, $cluster->incr('counter', 1, consistency: 'durable'));
+
+            // Object mapping over ClusterClient (setObject -> surgical incr -> getAs -> mergeObject)
+            self::assertNull($cluster->getAs('sessions.nonexistent', Session::class));
+
+            $createdAt = new \DateTimeImmutable('2026-08-10T10:00:00Z', new \DateTimeZone('UTC'));
+            $token = new Bytes("\xca\xfe\xba\xbe");
+            $sessionDto = new Session(
+                userId: 'ada',
+                views: 0,
+                status: SessionStatus::Active,
+                cart: [
+                    new CartItem(sku: 'BOOK-1', qty: 1, unitPrice: 29.95),
+                    new CartItem(sku: 'PEN-2', qty: 3, unitPrice: 2.5),
+                ],
+                tags: new TremulaSet(['cluster', 'php']),
+                token: $token,
+                createdAt: $createdAt,
+            );
+
+            self::assertTrue($cluster->setObject('sessions.s1', $sessionDto, consistency: 'replicated'));
+            self::assertSame(1, $cluster->incr('sessions.s1.views', 1, consistency: 'replicated'));
+
+            $loaded = $cluster->getAs('sessions.s1', Session::class);
+            self::assertInstanceOf(Session::class, $loaded);
+            self::assertSame('ada', $loaded->userId);
+            self::assertSame(1, $loaded->views);
+            self::assertSame(SessionStatus::Active, $loaded->status);
+            self::assertCount(2, $loaded->cart);
+            self::assertInstanceOf(CartItem::class, $loaded->cart[0]);
+            self::assertSame('BOOK-1', $loaded->cart[0]->sku);
+            self::assertSame(1, $loaded->cart[0]->qty);
+            self::assertEqualsWithDelta(29.95, $loaded->cart[0]->unitPrice, 1e-9);
+            self::assertInstanceOf(CartItem::class, $loaded->cart[1]);
+            self::assertSame('PEN-2', $loaded->cart[1]->sku);
+            self::assertSame(3, $loaded->cart[1]->qty);
+            self::assertInstanceOf(TremulaSet::class, $loaded->tags);
+            self::assertTrue($loaded->tags->contains('cluster'));
+            self::assertInstanceOf(Bytes::class, $loaded->token);
+            self::assertTrue($token->equals($loaded->token));
+            self::assertSame('2026-08-10T10:00:00+00:00', $loaded->createdAt?->format(\DateTimeInterface::ATOM));
+
+            $patch = new SessionPatch();
+            $patch->status = SessionStatus::Idle;
+            self::assertTrue($cluster->mergeObject('sessions.s1', $patch, consistency: 'replicated'));
+
+            $updated = $cluster->getAs('sessions.s1', Session::class);
+            self::assertInstanceOf(Session::class, $updated);
+            self::assertSame(SessionStatus::Idle, $updated->status);
+            self::assertSame(1, $updated->views);
+            self::assertCount(2, $updated->cart);
         } finally {
             if ($cluster !== null) {
                 $cluster->close();

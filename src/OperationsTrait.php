@@ -166,6 +166,29 @@ trait OperationsTrait
     }
 
     /**
+     * Fetches the value at $path and hydrates it into an instance of $className,
+     * returning null if the key does not exist or its value is null.
+     *
+     * @template T of object
+     * @param class-string<T> $className
+     * @param list<mixed>|null $params
+     * @return T|null
+     */
+    public function getAs(
+        string|Bytes $path,
+        string $className,
+        ?string $consistency = null,
+        ?array $params = null,
+    ): ?object {
+        $raw = $this->get($path, $consistency, $params);
+        if ($raw === null) {
+            return null;
+        }
+
+        return TremulaMapper::fromValue($raw, $className);
+    }
+
+    /**
      * @param list<mixed>|null $params
      * @return array<string, mixed>|null
      */
@@ -210,6 +233,46 @@ trait OperationsTrait
     }
 
     /**
+     * Serializes $object via TremulaMapper::toValue() and stores it at $path.
+     *
+     * @param list<mixed>|null $params
+     */
+    public function setObject(
+        string|Bytes $path,
+        object $object,
+        ?int $ttlMs = null,
+        ?int $ttlS = null,
+        ?int $idleTtlMs = null,
+        ?\DateTimeInterface $expiresAt = null,
+        bool $nx = false,
+        bool $xx = false,
+        bool $keepTtl = false,
+        ?int $ifVersion = null,
+        ?string $consistency = null,
+        ?array $params = null,
+    ): bool {
+        $mapped = TremulaMapper::toValue($object);
+        if ($mapped === []) {
+            $mapped = new \stdClass();
+        }
+
+        return $this->set(
+            path: $path,
+            value: $mapped,
+            ttlMs: $ttlMs,
+            ttlS: $ttlS,
+            idleTtlMs: $idleTtlMs,
+            expiresAt: $expiresAt,
+            nx: $nx,
+            xx: $xx,
+            keepTtl: $keepTtl,
+            ifVersion: $ifVersion,
+            consistency: $consistency,
+            params: $params,
+        );
+    }
+
+    /**
      * @param list<mixed>|null $params
      */
     public function merge(
@@ -230,6 +293,36 @@ trait OperationsTrait
         );
 
         return (bool) $this->call('merge', $path, $value, $opts);
+    }
+
+    /**
+     * Serializes $object via TremulaMapper::toValue() and merges its fields into $path.
+     *
+     * @param list<mixed>|null $params
+     */
+    public function mergeObject(
+        string|Bytes $path,
+        object $object,
+        ?int $ttlMs = null,
+        ?int $ttlS = null,
+        ?\DateTimeInterface $expiresAt = null,
+        ?string $consistency = null,
+        ?array $params = null,
+    ): bool {
+        $mapped = TremulaMapper::toValue($object);
+        if ($mapped === []) {
+            $mapped = new \stdClass();
+        }
+
+        return $this->merge(
+            path: $path,
+            value: $mapped,
+            ttlMs: $ttlMs,
+            ttlS: $ttlS,
+            expiresAt: $expiresAt,
+            consistency: $consistency,
+            params: $params,
+        );
     }
 
     /**

@@ -11,6 +11,10 @@ use Tremula\Exception\ClientException;
 use Tremula\Exception\InvalidPathException;
 use Tremula\Exception\WrongTypeException;
 use Tremula\Request;
+use Tremula\Tests\Fixtures\CartItem;
+use Tremula\Tests\Fixtures\Session;
+use Tremula\Tests\Fixtures\SessionPatch;
+use Tremula\Tests\Fixtures\SessionStatus;
 use Tremula\TremulaSet;
 
 final class StandaloneIntegrationTest extends TestCase
@@ -123,6 +127,71 @@ final class StandaloneIntegrationTest extends TestCase
         // del
         self::assertSame(1, $this->client->del('users.42.role'));
         self::assertFalse($this->client->exists('users.42.role'));
+    }
+
+    public function testObjectMappingSetMergeIncrAndGetAs(): void
+    {
+        self::assertNull($this->client->getAs('sessions.missing', Session::class));
+
+        $createdAt = new \DateTimeImmutable('2026-07-01T08:15:30Z', new \DateTimeZone('UTC'));
+        $token = new Bytes("\xde\xad\xbe\xef");
+
+        $session = new Session(
+            userId: 'user-42',
+            views: 0,
+            status: SessionStatus::Active,
+            cart: [
+                new CartItem(sku: 'SKU-1', qty: 2, unitPrice: 14.5),
+                new CartItem(sku: 'SKU-2', qty: 1, unitPrice: 99.0),
+            ],
+            tags: new TremulaSet(['vip', 'beta']),
+            token: $token,
+            createdAt: $createdAt,
+            localOnly: 'do-not-store',
+        );
+
+        self::assertTrue($this->client->setObject('sessions.s1', $session, ttlMs: 60_000));
+        self::assertFalse($this->client->setObject('sessions.s1', $session, nx: true));
+
+        // Wire field renaming & ignore check
+        self::assertSame('user-42', $this->client->get('sessions.s1.user_id'));
+        self::assertFalse($this->client->exists('sessions.s1.localOnly'));
+
+        // Surgical atomic increment on a nested DTO field
+        self::assertSame(1, $this->client->incr('sessions.s1.views'));
+
+        $loaded = $this->client->getAs('sessions.s1', Session::class);
+        self::assertInstanceOf(Session::class, $loaded);
+        self::assertSame('user-42', $loaded->userId);
+        self::assertSame(1, $loaded->views);
+        self::assertSame(SessionStatus::Active, $loaded->status);
+        self::assertCount(2, $loaded->cart);
+        self::assertInstanceOf(CartItem::class, $loaded->cart[0]);
+        self::assertSame('SKU-1', $loaded->cart[0]->sku);
+        self::assertSame(2, $loaded->cart[0]->qty);
+        self::assertEqualsWithDelta(14.5, $loaded->cart[0]->unitPrice, 1e-9);
+        self::assertInstanceOf(CartItem::class, $loaded->cart[1]);
+        self::assertSame('SKU-2', $loaded->cart[1]->sku);
+        self::assertInstanceOf(TremulaSet::class, $loaded->tags);
+        self::assertTrue($loaded->tags->contains('vip'));
+        self::assertTrue($loaded->tags->contains('beta'));
+        self::assertInstanceOf(Bytes::class, $loaded->token);
+        self::assertTrue($token->equals($loaded->token));
+        self::assertInstanceOf(\DateTimeImmutable::class, $loaded->createdAt);
+        self::assertSame('2026-07-01T08:15:30+00:00', $loaded->createdAt->format(\DateTimeInterface::ATOM));
+        self::assertSame('ephemeral', $loaded->localOnly);
+
+        // Partial mergeObject updates only initialized fields while preserving views & cart
+        $patch = new SessionPatch();
+        $patch->status = SessionStatus::Idle;
+        self::assertTrue($this->client->mergeObject('sessions.s1', $patch));
+
+        $afterMerge = $this->client->getAs('sessions.s1', Session::class);
+        self::assertInstanceOf(Session::class, $afterMerge);
+        self::assertSame('user-42', $afterMerge->userId);
+        self::assertSame(1, $afterMerge->views);
+        self::assertSame(SessionStatus::Idle, $afterMerge->status);
+        self::assertCount(2, $afterMerge->cart);
     }
 
     public function testCountersToggleAndTtl(): void
