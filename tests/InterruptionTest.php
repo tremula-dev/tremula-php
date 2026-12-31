@@ -59,11 +59,12 @@ final class InterruptionTest extends TestCase
             // Nobody reads, so this only gets to write a part.
             fn (Client $c) => $c->set('a', str_repeat('x', 5_000_000)),
         ];
-        foreach ($ways as $way) {
+        foreach ($ways as $i => $way) {
             $this->setUp();
-            // Otherwise, PHP goes on waiting before it calls the handler.
+            // PHP goes on waiting until then before it calls the handler. On Linux, writing fails then, so that needs
+            // to take longer than until the first signal.
             $socket = (new \ReflectionProperty(Client::class, 'socket'))->getValue($this->client);
-            stream_set_timeout($socket, 0, 100_000);
+            stream_set_timeout($socket, $i === 3 ? 1 : 0, $i === 3 ? 0 : 100_000);
             try {
                 self::interrupt(static fn () => throw new \DomainException('Interrupted'), fn () => $way($this->client));
                 self::fail('Expected an exception');
