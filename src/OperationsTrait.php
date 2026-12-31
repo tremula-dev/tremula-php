@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tremula;
 
+use Tremula\Exception\TremulaException;
+
 /**
  * Shared convenience operation surface implemented by both Client and ClusterClient.
  */
@@ -58,9 +60,9 @@ trait OperationsTrait
         return (int) $this->call('dbsize');
     }
 
-    public function flush(): bool
+    public function flush(?string $consistency = null): bool
     {
-        return (bool) $this->call('flush');
+        return (bool) $this->call('flush', null, null, self::buildOpts(consistency: $consistency));
     }
 
     public function save(bool $all = false): int
@@ -68,9 +70,14 @@ trait OperationsTrait
         return (int) $this->call('save', null, null, $all ? ['all' => true] : null);
     }
 
-    public function memoryUsage(string $path): int
+    /**
+     * Returns null if there is nothing at $path.
+     */
+    public function memoryUsage(string $path): ?int
     {
-        return (int) $this->call('memory.usage', $path);
+        $res = $this->call('memory.usage', $path);
+
+        return $res === null ? null : (int) $res;
     }
 
     /**
@@ -186,6 +193,28 @@ trait OperationsTrait
         }
 
         return TremulaMapper::fromValue($raw, $className);
+    }
+
+    /**
+     * Like getAs(), but throws if the key does not exist or its value is null.
+     *
+     * @template T of object
+     * @param class-string<T> $className
+     * @param list<mixed>|null $params
+     * @return T
+     */
+    public function getAsOrFail(
+        string|Bytes $path,
+        string $className,
+        ?string $consistency = null,
+        ?array $params = null,
+    ): object {
+        $object = $this->getAs($path, $className, $consistency, $params);
+        if ($object === null) {
+            throw new TremulaException($path instanceof Bytes ? 'Path not found' : "Path not found: \"{$path}\"");
+        }
+
+        return $object;
     }
 
     /**
@@ -901,12 +930,15 @@ trait OperationsTrait
     }
 
     /**
-     * @return array<string, mixed>
+     * Returns null if there is nothing at $path.
+     *
+     * @return array<string, mixed>|null
      */
-    public function bloomInfo(string $path, ?string $consistency = null): array
+    public function bloomInfo(string $path, ?string $consistency = null): ?array
     {
-        /** @var array<string, mixed> */
-        return $this->call('bloom.info', $path, null, self::buildOpts(consistency: $consistency));
+        $res = $this->call('bloom.info', $path, null, self::buildOpts(consistency: $consistency));
+
+        return is_array($res) ? $res : null;
     }
 
     /**
@@ -1100,9 +1132,14 @@ trait OperationsTrait
     /**
      * @return array<mixed>
      */
-    public function indexQuery(string $name, mixed $value, bool $includeValues = false): array
-    {
-        $opts = ['name' => $name];
+    public function indexQuery(
+        string $name,
+        mixed $value,
+        bool $includeValues = false,
+        ?string $consistency = null,
+    ): array {
+        $opts = self::buildOpts(consistency: $consistency) ?? [];
+        $opts['name'] = $name;
         if ($includeValues) {
             $opts['include_values'] = true;
         }
