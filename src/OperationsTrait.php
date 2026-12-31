@@ -1200,7 +1200,8 @@ trait OperationsTrait
 
     /**
      * Attaches a component to the objects at $pattern, or replaces the one with the same pattern and name. $component
-     * and $settings are hashes from pluginPut(). Without $component, everything that isn't given stays as it is.
+     * and $settings are hashes from pluginPut(). Everything that isn't given stays as it is, also with a new
+     * $component. An empty text for $settings removes them.
      *
      * Returns once all nodes use it, which can take more than 30 seconds. If it validates changes, everything that is
      * there already is checked first. If any of that is refused, this throws a ClientException with the code
